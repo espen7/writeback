@@ -45,17 +45,19 @@ type Field struct {
 	IsPK     bool
 }
 
-// Schema 描述一张 MySQL 表的字段清单。
+// Schema 描述一张数据库表的字段清单（支持单主键与复合主键）。
 type Schema struct {
-	Table   string
-	PKField Field
-	Fields  []Field // 按 BitIndex 升序排列
+	Table    string
+	PKFields []Field // 主键列（按声明顺序排列，支持复合主键）
+	Fields   []Field // 全部列（按 BitIndex 升序排列）
 }
 
 // Entity 是由 cmd/dirtygen 生成的持久化实体必须实现的最小接口。
 type Entity interface {
 	Table() string
 	PrimaryKey() string
+	// PKValues 返回与 Schema.PKFields 一一对应的强类型主键值。
+	PKValues() []any
 	Schema() *Schema
 	Dirty() BitSet
 	ClearDirty()
@@ -67,13 +69,14 @@ type Entity interface {
 
 // Mutation 是一次已冻结、跨 goroutine 只读安全的回写变更记录。
 type Mutation struct {
-	Table  string
-	PK     string
-	Key    EntityKey
-	Kind   MutationKind
-	Retry  bool
-	Dirty  BitSet
-	Schema *Schema
+	Table    string
+	PK       string
+	PKValues []any // 与 Schema.PKFields 一一对应的强类型主键值；为空时回退使用 PK
+	Key      EntityKey
+	Kind     MutationKind
+	Retry    bool
+	Dirty    BitSet
+	Schema   *Schema
 	// Values 当 Kind==KindUpdate && !Retry 时仅包含 Dirty 置脏列的值（与置脏 BitIndex 升序对齐）；
 	// 其余情况（KindInsert/KindUpsert/Retry）包含 Schema.Fields 的全量值快照。
 	Values []any

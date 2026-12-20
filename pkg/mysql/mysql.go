@@ -278,26 +278,42 @@ func buildSQL(schema *writeback.Schema, kind writeback.MutationKind, dirty write
 				sets = append(sets, fmt.Sprintf("`%s`=?", f.Column))
 			}
 		}
-		return fmt.Sprintf("UPDATE `%s` SET %s WHERE `%s`=?",
-			schema.Table, strings.Join(sets, ", "), schema.PKField.Column)
+		return fmt.Sprintf("UPDATE `%s` SET %s WHERE %s",
+			schema.Table, strings.Join(sets, ", "), buildWherePK(schema.PKFields))
 
 	case writeback.KindDelete:
-		return fmt.Sprintf("DELETE FROM `%s` WHERE `%s`=?",
-			schema.Table, schema.PKField.Column)
+		return fmt.Sprintf("DELETE FROM `%s` WHERE %s",
+			schema.Table, buildWherePK(schema.PKFields))
 
 	default:
 		return ""
 	}
 }
 
+func buildWherePK(pkFields []writeback.Field) string {
+	conds := make([]string, 0, len(pkFields))
+	for _, f := range pkFields {
+		conds = append(conds, fmt.Sprintf("`%s`=?", f.Column))
+	}
+	return strings.Join(conds, " AND ")
+}
+
+func pkArgs(mut writeback.Mutation) []any {
+	if len(mut.PKValues) > 0 {
+		return mut.PKValues
+	}
+	return []any{mut.PK}
+}
+
 func buildArgs(mut writeback.Mutation, effKind writeback.MutationKind) []any {
 	switch effKind {
 	case writeback.KindDelete:
-		return []any{mut.PK}
+		return pkArgs(mut)
 	case writeback.KindUpdate:
-		args := make([]any, 0, len(mut.Values)+1)
+		pks := pkArgs(mut)
+		args := make([]any, 0, len(mut.Values)+len(pks))
 		args = append(args, mut.Values...)
-		args = append(args, mut.PK)
+		args = append(args, pks...)
 		return args
 	default:
 		return mut.Values

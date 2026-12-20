@@ -20,10 +20,8 @@ const (
 
 var userProfileSchema = &writeback.Schema{
 	Table: "user_profile",
-	PKField: writeback.Field{
-		BitIndex: ColUserProfileUserID,
-		Column:   "user_id",
-		IsPK:     true,
+	PKFields: []writeback.Field{
+		{BitIndex: ColUserProfileUserID, Column: "user_id", IsPK: true},
 	},
 	Fields: []writeback.Field{
 		{BitIndex: ColUserProfileUserID, Column: "user_id", IsPK: true},
@@ -34,32 +32,39 @@ var userProfileSchema = &writeback.Schema{
 	},
 }
 
-// Table 返回对应的 MySQL 表名。
+// Table returns the database table name.
 func (e *UserProfile) Table() string {
 	return "user_profile"
 }
 
-// PrimaryKey 返回字符串形式的主键，供 writeback 追踪与哈希分片使用。
+// PrimaryKey returns the canonical string key (composite keys joined by ":").
 func (e *UserProfile) PrimaryKey() string {
 	return strconv.FormatInt(e.userID, 10)
 }
 
-// Schema 返回表的列元数据。
+// PKValues returns typed primary key values aligned with Schema.PKFields.
+func (e *UserProfile) PKValues() []any {
+	return []any{
+		e.userID,
+	}
+}
+
+// Schema returns the shared table metadata.
 func (e *UserProfile) Schema() *writeback.Schema {
 	return userProfileSchema
 }
 
-// Dirty 返回当前实体尚未消费的脏位图快照。
+// Dirty returns a cloned snapshot of pending dirty bits.
 func (e *UserProfile) Dirty() writeback.BitSet {
 	return e.dirty.Clone()
 }
 
-// ClearDirty 清零当前实体的脏位图。
+// ClearDirty resets dirty bits without shrinking capacity.
 func (e *UserProfile) ClearDirty() {
 	e.dirty.Reset()
 }
 
-// SetName 更新 name 字段并在值变化时置脏位。
+// SetName updates name and marks it dirty when the value changes.
 func (e *UserProfile) SetName(v string) {
 	if e.name == v {
 		return
@@ -68,7 +73,7 @@ func (e *UserProfile) SetName(v string) {
 	e.dirty.Set(ColUserProfileName)
 }
 
-// SetLevel 更新 level 字段并在值变化时置脏位。
+// SetLevel updates level and marks it dirty when the value changes.
 func (e *UserProfile) SetLevel(v int32) {
 	if e.level == v {
 		return
@@ -77,7 +82,7 @@ func (e *UserProfile) SetLevel(v int32) {
 	e.dirty.Set(ColUserProfileLevel)
 }
 
-// SetGold 更新 gold 字段并在值变化时置脏位。
+// SetGold updates gold and marks it dirty when the value changes.
 func (e *UserProfile) SetGold(v int64) {
 	if e.gold == v {
 		return
@@ -86,19 +91,19 @@ func (e *UserProfile) SetGold(v int64) {
 	e.dirty.Set(ColUserProfileGold)
 }
 
-// MutateSettings 在回调内直接修改 settings，结束时仅置 1 位脏位。
-// 序列化推迟到 Snapshot / ChangedValues（Flush 阶段）统一执行，避免高频修改反复 Marshal。
+// MutateSettings mutates settings in place and marks its dirty bit once.
+// Encoding (json) is deferred until Snapshot / ChangedValues runs at flush time.
 func (e *UserProfile) MutateSettings(fn func(*UserSettings)) {
 	fn(&e.settings)
 	e.dirty.Set(ColUserProfileSettings)
 }
 
-// MarkSettingsDirty 显式将 settings 标记为脏。
+// MarkSettingsDirty explicitly marks settings dirty.
 func (e *UserProfile) MarkSettingsDirty() {
 	e.dirty.Set(ColUserProfileSettings)
 }
 
-// Snapshot 生成不可变的全量字段快照（与 Schema.Fields 顺序一一对应）。
+// Snapshot returns an immutable full-row snapshot aligned with Schema.Fields.
 func (e *UserProfile) Snapshot() ([]any, error) {
 	settingsRaw, err := json.Marshal(&e.settings)
 	if err != nil {
@@ -113,7 +118,7 @@ func (e *UserProfile) Snapshot() ([]any, error) {
 	}, nil
 }
 
-// ChangedValues 仅拷贝 mask 置脏位的字段值（按 BitIndex 升序排列）。
+// ChangedValues returns only the values for bits set in mask (ascending BitIndex order).
 func (e *UserProfile) ChangedValues(mask writeback.BitSet) ([]any, error) {
 	vals := make([]any, 0, mask.Count())
 	if mask.Has(ColUserProfileUserID) {

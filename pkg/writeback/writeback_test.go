@@ -22,8 +22,8 @@ type testItem struct {
 }
 
 var testItemSchema = &writeback.Schema{
-	Table:   "test_item",
-	PKField: writeback.Field{BitIndex: 0, Column: "id", IsPK: true},
+	Table:    "test_item",
+	PKFields: []writeback.Field{{BitIndex: 0, Column: "id", IsPK: true}},
 	Fields: []writeback.Field{
 		{BitIndex: 0, Column: "id", IsPK: true},
 		{BitIndex: 1, Column: "name"},
@@ -34,6 +34,7 @@ var testItemSchema = &writeback.Schema{
 
 func (e *testItem) Table() string             { return "test_item" }
 func (e *testItem) PrimaryKey() string        { return string(rune('0' + e.id)) }
+func (e *testItem) PKValues() []any           { return []any{e.id} }
 func (e *testItem) Schema() *writeback.Schema { return testItemSchema }
 func (e *testItem) Dirty() writeback.BitSet   { return e.dirty.Clone() }
 func (e *testItem) ClearDirty()               { e.dirty.Reset() }

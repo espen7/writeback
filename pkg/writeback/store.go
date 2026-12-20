@@ -170,15 +170,16 @@ func (s *Store) Flush(submitter Submitter) (int, error) {
 		s.seqGen++
 		seq := s.seqGen
 		mut := Mutation{
-			Table:  en.key.Table,
-			PK:     en.key.PK,
-			Key:    en.key,
-			Kind:   kind,
-			Retry:  isRetry,
-			Dirty:  dirtySnapshot,
-			Schema: en.schema,
-			Values: values,
-			Seq:    seq,
+			Table:    en.key.Table,
+			PK:       en.key.PK,
+			PKValues: en.entity.PKValues(),
+			Key:      en.key,
+			Kind:     kind,
+			Retry:    isRetry,
+			Dirty:    dirtySnapshot,
+			Schema:   en.schema,
+			Values:   values,
+			Seq:      seq,
 		}
 
 		if err := submitter.TrySubmit(mut); err != nil {
@@ -232,12 +233,13 @@ func (s *Store) BuildSyncFallback() ([]Mutation, error) {
 		}
 		if en.deleted || en.stagedKind == KindDelete || en.retryKind == KindDelete || en.inFlightKind == KindDelete {
 			out = append(out, Mutation{
-				Table:  en.key.Table,
-				PK:     en.key.PK,
-				Key:    en.key,
-				Kind:   KindDelete,
-				Retry:  true,
-				Schema: en.schema,
+				Table:    en.key.Table,
+				PK:       en.key.PK,
+				PKValues: en.entity.PKValues(),
+				Key:      en.key,
+				Kind:     KindDelete,
+				Retry:    true,
+				Schema:   en.schema,
 			})
 			continue
 		}
@@ -246,13 +248,14 @@ func (s *Store) BuildSyncFallback() ([]Mutation, error) {
 			return nil, fmt.Errorf("writeback fallback snapshot %s: %w", en.key, err)
 		}
 		out = append(out, Mutation{
-			Table:  en.key.Table,
-			PK:     en.key.PK,
-			Key:    en.key,
-			Kind:   KindUpsert,
-			Retry:  true,
-			Schema: en.schema,
-			Values: vals,
+			Table:    en.key.Table,
+			PK:       en.key.PK,
+			PKValues: en.entity.PKValues(),
+			Key:      en.key,
+			Kind:     KindUpsert,
+			Retry:    true,
+			Schema:   en.schema,
+			Values:   vals,
 		})
 	}
 	return out, nil

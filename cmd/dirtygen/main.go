@@ -1,7 +1,14 @@
-// dirtygen 是一个零外部依赖的轻量 go/ast 代码生成器（纯 MySQL 版）。
-// 用法：在含 //writeback:entity 注释的 Go 文件所在目录执行：
+// dirtygen is a zero-dependency go/ast code generator for writeback entities.
 //
-//	go run ../../cmd/dirtygen -type=PlayerProfile
+// Usage:
+//
+//	go run github.com/espen7/writeback/cmd/dirtygen -type=UserProfile
+//
+// Supported struct tags:
+//   - db:"col" / db:"col,pk"   Single or composite primary keys (int64/uint64/string/int32/int).
+//   - codec:"json"             Lazy encoding/json marshaling on Snapshot/ChangedValues.
+//   - codec:"binary"           Lazy encoding.BinaryMarshaler marshaling on Snapshot/ChangedValues.
+//   - codec:"proto"            Lazy google.golang.org/protobuf/proto.Marshal on Snapshot/ChangedValues.
 package main
 
 import (
@@ -21,38 +28,41 @@ import (
 )
 
 type fieldSpec struct {
-	GoName      string
-	ExportName  string
-	GoType      string
-	Column      string
-	IsPK        bool
-	IsBytes     bool
-	IsCodecJSON bool
-	BitIndex    int
+	GoName     string
+	ExportName string
+	GoType     string
+	Column     string
+	IsPK       bool
+	IsBytes    bool
+	Codec      string // "", "json", "binary", "proto"
+	PKExpr     string
+	BitIndex   int
 }
 
 type entitySpec struct {
-	Package      string
-	TypeName     string
-	SchemaVar    string
-	TableName    string
-	PKField      fieldSpec
-	Fields       []fieldSpec
-	HasBytes     bool
-	HasCodecJSON bool
-	NeedStrconv  bool
-	PKFormat     string
-	ConstPrefix  string
+	Package       string
+	TypeName      string
+	SchemaVar     string
+	TableName     string
+	PKFields      []fieldSpec
+	Fields        []fieldSpec
+	HasBytes      bool
+	HasCodecJSON  bool
+	HasCodecProto bool
+	HasAnyCodec   bool
+	NeedStrconv   bool
+	NeedStrings   bool
+	ConstPrefix   string
 }
 
 func main() {
-	typeName := flag.String("type", "", "目标实体 struct 名称（必填）")
-	srcDir := flag.String("dir", ".", "扫描目录（默认为当前目录）")
-	outFile := flag.String("out", "", "输出文件名（默认为 <snake_type>_gen.go）")
+	typeName := flag.String("type", "", "target entity struct name (required)")
+	srcDir := flag.String("dir", ".", "directory to scan (default: current directory)")
+	outFile := flag.String("out", "", "output file name (default: <snake_type>_gen.go)")
 	flag.Parse()
 
 	if *typeName == "" {
-		fmt.Fprintln(os.Stderr, "dirtygen: -type 参数不能为空")
+		fmt.Fprintln(os.Stderr, "dirtygen: -type is required")
 		os.Exit(2)
 	}
 
@@ -103,7 +113,7 @@ func parseEntity(dir, targetType string) (entitySpec, error) {
 					}
 					st, ok := ts.Type.(*ast.StructType)
 					if !ok {
-						return entitySpec{}, fmt.Errorf("%s 不是 struct 类型", targetType)
+						return entitySpec{}, fmt.Errorf("%s is not a struct type", targetType)
 					}
 					if tableName == "" {
 						tableName = extractTableName(ts.Doc)
@@ -116,7 +126,7 @@ func parseEntity(dir, targetType string) (entitySpec, error) {
 			}
 		}
 	}
-	return entitySpec{}, fmt.Errorf("在目录 %s 中未找到类型 %s", dir, targetType)
+	return entitySpec{}, fmt.Errorf("type %s not found in %s", targetType, dir)
 }
 
 func buildSpec(pkgName, typeName, tableName string, st *ast.StructType) (entitySpec, error) {
@@ -128,7 +138,6 @@ func buildSpec(pkgName, typeName, tableName string, st *ast.StructType) (entityS
 		ConstPrefix: "Col" + typeName,
 	}
 
-	pkFound := false
 	for _, field := range st.Fields.List {
 		if field.Tag == nil || len(field.Names) == 0 {
 			continue
@@ -147,60 +156,81 @@ func buildSpec(pkgName, typeName, tableName string, st *ast.StructType) (entityS
 			continue
 		}
 		codec := strings.TrimSpace(tag.Get("codec"))
-		if codec != "" && codec != "json" {
-			return entitySpec{}, fmt.Errorf("字段 %s 不支持的 codec %q（当前仅支持 \"json\"）", identNames(field.Names), codec)
+		switch codec {
+		case "", "json", "binary", "proto":
+		default:
+			return entitySpec{}, fmt.Errorf("field %s unsupported codec %q (supported: json, binary, proto)", identNames(field.Names), codec)
 		}
-		isCodecJSON := codec == "json"
-		if isCodecJSON && isPK {
-			return entitySpec{}, fmt.Errorf("主键字段 %s 不允许使用 codec=json", identNames(field.Names))
+		if codec != "" && isPK {
+			return entitySpec{}, fmt.Errorf("primary key field %s cannot use codec=%s", identNames(field.Names), codec)
 		}
 		goType := exprToString(field.Type)
 		isBytes := goType == "[]byte"
 		if isBytes {
 			spec.HasBytes = true
 		}
-		if isCodecJSON {
+		if codec != "" {
+			spec.HasAnyCodec = true
+		}
+		if codec == "json" {
 			spec.HasCodecJSON = true
+		}
+		if codec == "proto" {
+			spec.HasCodecProto = true
 		}
 
 		for _, ident := range field.Names {
 			fs := fieldSpec{
-				GoName:      ident.Name,
-				ExportName:  exportName(ident.Name),
-				GoType:      goType,
-				Column:      col,
-				IsPK:        isPK,
-				IsBytes:     isBytes,
-				IsCodecJSON: isCodecJSON,
-				BitIndex:    len(spec.Fields),
+				GoName:     ident.Name,
+				ExportName: exportName(ident.Name),
+				GoType:     goType,
+				Column:     col,
+				IsPK:       isPK,
+				IsBytes:    isBytes,
+				Codec:      codec,
+				BitIndex:   len(spec.Fields),
+			}
+			if isPK {
+				pkExpr, needStrconv, err := formatPKExpr(fs.GoName, fs.GoType)
+				if err != nil {
+					return entitySpec{}, fmt.Errorf("field %s: %w", fs.GoName, err)
+				}
+				fs.PKExpr = pkExpr
+				if needStrconv {
+					spec.NeedStrconv = true
+				}
+				spec.PKFields = append(spec.PKFields, fs)
 			}
 			spec.Fields = append(spec.Fields, fs)
-			if isPK {
-				if pkFound {
-					return entitySpec{}, fmt.Errorf("%s 暂仅支持单主键字段", typeName)
-				}
-				pkFound = true
-				spec.PKField = fs
-			}
 		}
 	}
 
-	if !pkFound {
-		return entitySpec{}, fmt.Errorf("%s 缺少带 pk 标记的 db tag 主键字段", typeName)
+	if len(spec.PKFields) == 0 {
+		return entitySpec{}, fmt.Errorf("%s has no primary key field tagged with db:\"col,pk\"", typeName)
 	}
-	switch spec.PKField.GoType {
-	case "int64":
-		spec.NeedStrconv = true
-		spec.PKFormat = "strconv.FormatInt(e." + spec.PKField.GoName + ", 10)"
-	case "uint64":
-		spec.NeedStrconv = true
-		spec.PKFormat = "strconv.FormatUint(e." + spec.PKField.GoName + ", 10)"
-	case "string":
-		spec.PKFormat = "e." + spec.PKField.GoName
-	default:
-		return entitySpec{}, fmt.Errorf("不支持的主键类型 %s（仅支持 int64 / uint64 / string）", spec.PKField.GoType)
+	if len(spec.PKFields) > 1 {
+		spec.NeedStrings = true
 	}
 	return spec, nil
+}
+
+func formatPKExpr(goName, goType string) (expr string, needStrconv bool, err error) {
+	switch goType {
+	case "int64":
+		return "strconv.FormatInt(e." + goName + ", 10)", true, nil
+	case "int32":
+		return "strconv.FormatInt(int64(e." + goName + "), 10)", true, nil
+	case "int":
+		return "strconv.Itoa(e." + goName + ")", true, nil
+	case "uint64":
+		return "strconv.FormatUint(e." + goName + ", 10)", true, nil
+	case "uint32":
+		return "strconv.FormatUint(uint64(e." + goName + "), 10)", true, nil
+	case "string":
+		return "e." + goName, false, nil
+	default:
+		return "", false, fmt.Errorf("unsupported primary key type %s", goType)
+	}
 }
 
 func extractTableName(cg *ast.CommentGroup) string {
@@ -281,8 +311,30 @@ func exportName(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
+func marshalExpr(f fieldSpec) string {
+	switch f.Codec {
+	case "json":
+		return "json.Marshal(&e." + f.GoName + ")"
+	case "binary":
+		return "e." + f.GoName + ".MarshalBinary()"
+	case "proto":
+		if strings.HasPrefix(f.GoType, "*") {
+			return "proto.Marshal(e." + f.GoName + ")"
+		}
+		return "proto.Marshal(&e." + f.GoName + ")"
+	default:
+		return ""
+	}
+}
+
 func render(spec entitySpec) ([]byte, error) {
-	tmpl, err := template.New("entity").Parse(entityTemplate)
+	funcs := template.FuncMap{
+		"marshalExpr": marshalExpr,
+		"isComposite": func(codec string) bool { return codec != "" },
+		"isPtr":       func(goType string) bool { return strings.HasPrefix(goType, "*") },
+		"trimPtr":     func(goType string) string { return strings.TrimPrefix(goType, "*") },
+	}
+	tmpl, err := template.New("entity").Funcs(funcs).Parse(entityTemplate)
 	if err != nil {
 		return nil, fmt.Errorf("parse template: %w", err)
 	}
@@ -307,6 +359,8 @@ import (
 {{- end}}
 {{- if .HasCodecJSON}}
 	"encoding/json"
+{{- end}}
+{{- if .HasAnyCodec}}
 	"fmt"
 {{- end}}
 {{- if .HasBytes}}
@@ -315,8 +369,14 @@ import (
 {{- if .NeedStrconv}}
 	"strconv"
 {{- end}}
+{{- if .NeedStrings}}
+	"strings"
+{{- end}}
 
 	"github.com/espen7/writeback/pkg/writeback"
+{{- if .HasCodecProto}}
+	"google.golang.org/protobuf/proto"
+{{- end}}
 )
 
 const (
@@ -327,10 +387,10 @@ const (
 
 var {{.SchemaVar}} = &writeback.Schema{
 	Table: "{{.TableName}}",
-	PKField: writeback.Field{
-		BitIndex: {{$.ConstPrefix}}{{.PKField.ExportName}},
-		Column:   "{{.PKField.Column}}",
-		IsPK:     true,
+	PKFields: []writeback.Field{
+{{- range .PKFields}}
+		{BitIndex: {{$.ConstPrefix}}{{.ExportName}}, Column: "{{.Column}}", IsPK: true},
+{{- end}}
 	},
 	Fields: []writeback.Field{
 {{- range .Fields}}
@@ -339,46 +399,80 @@ var {{.SchemaVar}} = &writeback.Schema{
 	},
 }
 
-// Table 返回对应的 MySQL 表名。
+// Table returns the database table name.
 func (e *{{.TypeName}}) Table() string {
 	return "{{.TableName}}"
 }
 
-// PrimaryKey 返回字符串形式的主键，供 writeback 追踪与哈希分片使用。
+// PrimaryKey returns the canonical string key (composite keys joined by ":").
 func (e *{{.TypeName}}) PrimaryKey() string {
-	return {{.PKFormat}}
+{{- if eq (len .PKFields) 1}}
+	return {{(index .PKFields 0).PKExpr}}
+{{- else}}
+	return strings.Join([]string{
+{{- range .PKFields}}
+		{{.PKExpr}},
+{{- end}}
+	}, ":")
+{{- end}}
 }
 
-// Schema 返回表的列元数据。
+// PKValues returns typed primary key values aligned with Schema.PKFields.
+func (e *{{.TypeName}}) PKValues() []any {
+	return []any{
+{{- range .PKFields}}
+		e.{{.GoName}},
+{{- end}}
+	}
+}
+
+// Schema returns the shared table metadata.
 func (e *{{.TypeName}}) Schema() *writeback.Schema {
 	return {{.SchemaVar}}
 }
 
-// Dirty 返回当前实体尚未消费的脏位图快照。
+// Dirty returns a cloned snapshot of pending dirty bits.
 func (e *{{.TypeName}}) Dirty() writeback.BitSet {
 	return e.dirty.Clone()
 }
 
-// ClearDirty 清零当前实体的脏位图。
+// ClearDirty resets dirty bits without shrinking capacity.
 func (e *{{.TypeName}}) ClearDirty() {
 	e.dirty.Reset()
 }
 {{range .Fields}}
 {{- if not .IsPK}}
-{{- if .IsCodecJSON}}
-// Mutate{{.ExportName}} 在回调内直接修改 {{.GoName}}，结束时仅置 1 位脏位。
-// 序列化推迟到 Snapshot / ChangedValues（Flush 阶段）统一执行，避免高频修改反复 Marshal。
+{{- if isComposite .Codec}}
+{{- if isPtr .GoType}}
+// Set{{.ExportName}} replaces {{.GoName}} and marks its dirty bit.
+func (e *{{$.TypeName}}) Set{{.ExportName}}(v {{.GoType}}) {
+	e.{{.GoName}} = v
+	e.dirty.Set({{$.ConstPrefix}}{{.ExportName}})
+}
+
+// Mutate{{.ExportName}} mutates {{.GoName}} in place (initializing if nil) and marks it dirty once.
+func (e *{{$.TypeName}}) Mutate{{.ExportName}}(fn func({{.GoType}})) {
+	if e.{{.GoName}} == nil {
+		e.{{.GoName}} = new({{trimPtr .GoType}})
+	}
+	fn(e.{{.GoName}})
+	e.dirty.Set({{$.ConstPrefix}}{{.ExportName}})
+}
+{{- else}}
+// Mutate{{.ExportName}} mutates {{.GoName}} in place and marks its dirty bit once.
+// Encoding ({{.Codec}}) is deferred until Snapshot / ChangedValues runs at flush time.
 func (e *{{$.TypeName}}) Mutate{{.ExportName}}(fn func(*{{.GoType}})) {
 	fn(&e.{{.GoName}})
 	e.dirty.Set({{$.ConstPrefix}}{{.ExportName}})
 }
+{{- end}}
 
-// Mark{{.ExportName}}Dirty 显式将 {{.GoName}} 标记为脏。
+// Mark{{.ExportName}}Dirty explicitly marks {{.GoName}} dirty.
 func (e *{{$.TypeName}}) Mark{{.ExportName}}Dirty() {
 	e.dirty.Set({{$.ConstPrefix}}{{.ExportName}})
 }
 {{- else}}
-// Set{{.ExportName}} 更新 {{.GoName}} 字段并在值变化时置脏位。
+// Set{{.ExportName}} updates {{.GoName}} and marks it dirty when the value changes.
 func (e *{{$.TypeName}}) Set{{.ExportName}}(v {{.GoType}}) {
 {{- if .IsBytes}}
 	if bytes.Equal(e.{{.GoName}}, v) {
@@ -396,11 +490,11 @@ func (e *{{$.TypeName}}) Set{{.ExportName}}(v {{.GoType}}) {
 {{- end}}
 {{- end}}
 {{end}}
-// Snapshot 生成不可变的全量字段快照（与 Schema.Fields 顺序一一对应）。
+// Snapshot returns an immutable full-row snapshot aligned with Schema.Fields.
 func (e *{{.TypeName}}) Snapshot() ([]any, error) {
 {{- range .Fields}}
-{{- if .IsCodecJSON}}
-	{{.GoName}}Raw, err := json.Marshal(&e.{{.GoName}})
+{{- if isComposite .Codec}}
+	{{.GoName}}Raw, err := {{marshalExpr .}}
 	if err != nil {
 		return nil, fmt.Errorf("marshal {{$.TypeName}}.{{.GoName}}: %w", err)
 	}
@@ -408,7 +502,7 @@ func (e *{{.TypeName}}) Snapshot() ([]any, error) {
 {{- end}}
 	return []any{
 {{- range .Fields}}
-{{- if .IsCodecJSON}}
+{{- if isComposite .Codec}}
 		{{.GoName}}Raw,
 {{- else if .IsBytes}}
 		slices.Clone(e.{{.GoName}}),
@@ -419,13 +513,13 @@ func (e *{{.TypeName}}) Snapshot() ([]any, error) {
 	}, nil
 }
 
-// ChangedValues 仅拷贝 mask 置脏位的字段值（按 BitIndex 升序排列）。
+// ChangedValues returns only the values for bits set in mask (ascending BitIndex order).
 func (e *{{.TypeName}}) ChangedValues(mask writeback.BitSet) ([]any, error) {
 	vals := make([]any, 0, mask.Count())
 {{- range .Fields}}
 	if mask.Has({{$.ConstPrefix}}{{.ExportName}}) {
-{{- if .IsCodecJSON}}
-		raw, err := json.Marshal(&e.{{.GoName}})
+{{- if isComposite .Codec}}
+		raw, err := {{marshalExpr .}}
 		if err != nil {
 			return nil, fmt.Errorf("marshal {{$.TypeName}}.{{.GoName}}: %w", err)
 		}
